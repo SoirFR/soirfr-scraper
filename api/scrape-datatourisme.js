@@ -16,6 +16,17 @@
 // 4. mapCat now only emits category slugs that exist, and falls back to
 //    'autre' rather than 'patrimoine'.
 // 5. Blood drives added to the junk blocklist.
+//
+// ── Fixed 27 Aug 2026 ─────────────────────────────────────────────────────
+// 10. The existing-id fetch asked for limit=20000. Supabase caps every
+//     response at 1000 rows and ignores the rest of that limit, so this run
+//     only ever knew 1000 of ~3,900 datatourisme events. Everything past the
+//     first 1000 looked new, was queued for insert, and was rejected 409 on
+//     events_source_event_id_unique. It degraded quietly as the archive grew
+//     and reached zero rows added on 23 Aug. Now paginated with Range
+//     headers, and the run refuses to insert at all if that set comes back
+//     incomplete. A rejected batch is also retried row by row, because one
+//     already-present row used to discard the other forty-nine.
 // ──────────────────────────────────────────────────────────────────────────
 
 const SB_URL = 'https://ebinsidruxvbzukobshf.supabase.co';
@@ -47,6 +58,13 @@ const PAGES_PER_ZONE = 4;   // 4 pages x 250 = up to 1000 examined per zone
 const ADD_BUDGET = 400;     // max new rows inserted per run
 let ADDS_USED = 0;
 
+// FIX 10: a batch of 50 is rejected whole if even one row is already present.
+// A rejected batch is halved and retried, which isolates the offending rows in
+// roughly a dozen requests rather than fifty. Bounded, because every retry is
+// its own HTTP request and the function has a wall clock.
+const SPLIT_BUDGET = 400;
+let SPLITS_USED = 0;
+
 module.exports = async function handler(req, res) {
   const CRON_SECRET = process.env.CRON_SECRET;
   const DT_KEY = process.env.DATATOURISME_API_KEY;
@@ -59,7 +77,6 @@ module.exports = async function handler(req, res) {
   //     an unauthenticated poke, without ever printing the secret itself
   const authHeader = String(req.headers['authorization'] || '').trim();
   const expected = CRON_SECRET ? `Bearer ${String(CRON_SECRET).trim()}` : null;
-
   if (expected && authHeader !== expected) {
     console.error('[datatourisme] auth rejected ' + JSON.stringify({
       has_auth_header: Boolean(req.headers['authorization']),
@@ -75,25 +92,56 @@ module.exports = async function handler(req, res) {
   if (!DT_KEY) return res.status(500).json({ error: 'No DATATOURISME_API_KEY' });
 
   ADDS_USED = 0;
+  SPLITS_USED = 0;
   const today = new Date().toISOString().split('T')[0];
   const results = [], errors = [];
 
   // Existing ids once per run, then checked in memory.
+  // FIX 10: limit=20000 was silently capped at 1000. Page through instead.
   const existingIds = new Set();
   let existing_known = 0;
+  let existing_complete = false;
+  const EXISTING_PAGE = 1000;
   try {
-    const r = await fetch(
-      `${SB_URL}/rest/v1/events?source_name=eq.datatourisme&select=source_event_id&limit=20000`,
-      { headers: { 'apikey': SB_KEY, 'Authorization': `Bearer ${SB_KEY}` } }
-    );
-    if (!r.ok) {
-      errors.push({ stage: 'load_existing', status: r.status, body: (await r.text()).slice(0, 300) });
-    } else {
-      for (const e of (await r.json()) || []) existingIds.add(String(e.source_event_id));
-      existing_known = existingIds.size;
+    for (let from = 0; ; from += EXISTING_PAGE) {
+      const r = await fetch(
+        `${SB_URL}/rest/v1/events?source_name=eq.datatourisme&select=source_event_id&order=source_event_id.asc`,
+        { headers: {
+            'apikey': SB_KEY,
+            'Authorization': `Bearer ${SB_KEY}`,
+            'Range-Unit': 'items',
+            'Range': `${from}-${from + EXISTING_PAGE - 1}`,
+        } }
+      );
+      if (!r.ok) {
+        errors.push({ stage: 'load_existing', status: r.status, from, body: (await r.text()).slice(0, 300) });
+        break;
+      }
+      const page = (await r.json()) || [];
+      for (const e of page) existingIds.add(String(e.source_event_id));
+      if (page.length < EXISTING_PAGE) { existing_complete = true; break; }
+      if (from > 200000) {
+        errors.push({ stage: 'load_existing', error: 'pagination runaway guard tripped' });
+        break;
+      }
     }
+    existing_known = existingIds.size;
   } catch (e) {
     errors.push({ stage: 'load_existing', error: e.message });
+  }
+
+  // FIX 10: inserting against a partial id set is exactly the failure this
+  // fixes. Better to do nothing and say so than to spend the run on 409s.
+  if (!existing_complete) {
+    const aborted = {
+      success: false,
+      aborted: true,
+      reason: 'existing id set incomplete, refusing to insert',
+      existing_known,
+      errors,
+    };
+    console.error('[datatourisme] ' + JSON.stringify(aborted));
+    return res.status(200).json(aborted);
   }
 
   for (const zone of ZONES) {
@@ -111,6 +159,7 @@ module.exports = async function handler(req, res) {
   const total_added = results.reduce((s, r) => s + (r.added || 0), 0);
   const total_kept  = results.reduce((s, r) => s + (r.kept  || 0), 0);
   const total_found = results.reduce((s, r) => s + (r.found || 0), 0);
+  const total_skipped_duplicate = results.reduce((s, r) => s + (r.skipped_duplicate || 0), 0);
 
   // FIX 1: success now means success. If anything failed, it says so here.
   const summary = {
@@ -119,6 +168,7 @@ module.exports = async function handler(req, res) {
     total_found,
     total_kept,
     total_added,
+    total_skipped_duplicate,
     results,
     errors,
   };
@@ -131,6 +181,7 @@ module.exports = async function handler(req, res) {
     total_found,
     total_kept,
     total_added,
+    total_skipped_duplicate,
     per_zone: results,
   }));
   for (const err of errors) console.error('[datatourisme] ' + JSON.stringify(err));
@@ -139,7 +190,7 @@ module.exports = async function handler(req, res) {
 };
 
 async function harvestZone(zone, key, today, existingIds) {
-  let found = 0, kept = 0, added = 0, pages = 0;
+  let found = 0, kept = 0, added = 0, pages = 0, skipped_duplicate = 0;
   const errors = [];
   const rows = [];
 
@@ -159,7 +210,6 @@ async function harvestZone(zone, key, today, existingIds) {
       errors.push({ stage: 'fetch', url: String(url).slice(0, 200), error: e.message });
       break;
     }
-
     // FIX 1: this is the line that hid the problem for a week.
     if (!res.ok) {
       let body = '';
@@ -167,7 +217,6 @@ async function harvestZone(zone, key, today, existingIds) {
       errors.push({ stage: 'api', status: res.status, url: String(url).slice(0, 200), body });
       break;
     }
-
     let data;
     try {
       data = await res.json();
@@ -200,8 +249,51 @@ async function harvestZone(zone, key, today, existingIds) {
 
   for (let i = 0; i < rows.length; i += 50) {
     if (ADDS_USED >= ADD_BUDGET) break;
-    const batch = rows.slice(i, i + 50);
-    const ins = await fetch(`${SB_URL}/rest/v1/events`, {
+    const r = await insertRows(rows.slice(i, i + 50), errors);
+    added += r.added;
+    skipped_duplicate += r.skipped;
+  }
+
+  return { found, kept, added, skipped_duplicate, pages, errors };
+}
+
+// FIX 10: one already-present row used to reject all fifty. There are two
+// unique constraints on events and paginating the id set only cures
+// collisions on the first, so a 409 halves the batch and retries each half.
+// A batch of fifty holding one duplicate resolves in about a dozen requests.
+async function insertRows(batch, errors) {
+  if (!batch.length || ADDS_USED >= ADD_BUDGET) return { added: 0, skipped: 0 };
+
+  const r = await postRows(batch);
+  if (r.ok) {
+    ADDS_USED += batch.length;
+    return { added: batch.length, skipped: 0 };
+  }
+  if (r.status !== 409) {
+    // FIX 1: insert failures were swallowed too.
+    errors.push({ stage: 'insert', status: r.status, rows: batch.length, body: r.body });
+    return { added: 0, skipped: 0 };
+  }
+  // A single row rejected as a duplicate is the expected case, not an error.
+  if (batch.length === 1) return { added: 0, skipped: 1 };
+
+  if (SPLITS_USED >= SPLIT_BUDGET) {
+    errors.push({ stage: 'insert_split', error: 'split budget exhausted', rows: batch.length });
+    return { added: 0, skipped: 0 };
+  }
+  SPLITS_USED++;
+
+  const mid = Math.floor(batch.length / 2);
+  const a = await insertRows(batch.slice(0, mid), errors);
+  const b = await insertRows(batch.slice(mid), errors);
+  return { added: a.added + b.added, skipped: a.skipped + b.skipped };
+}
+
+// FIX 10: one POST with the response already read, so the caller can branch
+// on 409 without having to re-read a body that has already been consumed.
+async function postRows(batch) {
+  try {
+    const r = await fetch(`${SB_URL}/rest/v1/events`, {
       method: 'POST',
       headers: {
         'apikey': SB_KEY, 'Authorization': `Bearer ${SB_KEY}`,
@@ -209,18 +301,13 @@ async function harvestZone(zone, key, today, existingIds) {
       },
       body: JSON.stringify(batch)
     });
-    if (ins.ok) {
-      added += batch.length;
-      ADDS_USED += batch.length;
-    } else {
-      // FIX 1: insert failures were swallowed too.
-      let body = '';
-      try { body = (await ins.text()).slice(0, 400); } catch {}
-      errors.push({ stage: 'insert', status: ins.status, rows: batch.length, body });
-    }
+    if (r.ok) return { ok: true, status: r.status };
+    let body = '';
+    try { body = (await r.text()).slice(0, 400); } catch {}
+    return { ok: false, status: r.status, body };
+  } catch (e) {
+    return { ok: false, status: 0, body: e.message };
   }
-
-  return { found, kept, added, pages, errors };
 }
 
 // Turn one DATAtourisme POI into an events row, or null if it is unusable.
@@ -346,7 +433,6 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 function isJunk(title, description) {
   if (!title) return true;
   const t = title.toLowerCase();
-
   const junkPhrases = [
     'recrutement sans cv', 'recrute des ', 'recrute un ', 'recrutez sans',
     'manpower', 'adecco', 'france travail', 'pôle emploi',
@@ -370,7 +456,6 @@ function isJunk(title, description) {
     'don du sang', 'don de sang', 'collecte de sang', 'collecte don du sang',
     'donneurs de sang', 'donneur de sang', 'établissement français du sang',
   ];
-
   return junkPhrases.some(kw => t.includes(kw));
 }
 
@@ -392,7 +477,6 @@ function pickCategory(title, description, types) {
 function mapCat(raw) {
   if (!raw) return 'autre';
   const r = raw.toLowerCase();
-
   if (/balade enchant/.test(r)) return 'patrimoine';
   if (/\bconcert\b|\bjazz\b|\brock\b|\bchanson\b|\borchestre\b|\bpiano\b|\bchorale\b|\bchant\b|\bblues\b|\bgospel\b|\bopéra\b|\brécital\b|\bfanfare\b|musique live|soirée musicale|musicevent/.test(r)) return 'musique';
   if (/\bcinéma\b|\bciné\b|\bfilm\b|\bprojection\b|\bdocumentaire\b|screeningevent/.test(r)) return 'cinema';
