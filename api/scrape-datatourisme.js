@@ -38,7 +38,7 @@ const API = 'https://api.datatourisme.fr/v1/entertainmentAndEvent';
 // return the unfiltered total), so date and department are applied here after
 // fetching. Verified against the live API, Aug 2026.
 const ZONES = [
-  { dept: '71', name: 'Saône-et-Loire', lat: 46.7806, lng: 4.8531, radius: '55km' },
+  { dept: '71', name: 'Saône-et-Loire', lat: 46.7806, lng: 4.8531, radius: '55km', pages: 10 },
   { dept: '21', name: "Côte-d'Or", lat: 47.3220, lng: 5.0415, radius: '55km' },
   { dept: '89', name: 'Yonne', lat: 47.7980, lng: 3.5670, radius: '50km' },
   { dept: '58', name: 'Nièvre', lat: 46.9900, lng: 3.1590, radius: '50km' },
@@ -202,7 +202,7 @@ async function harvestZone(zone, key, today, existingIds) {
   });
   let url = `${API}?${params}`;
 
-  while (url && pages < PAGES_PER_ZONE && ADDS_USED + rows.length < ADD_BUDGET) {
+  while (url && pages < (zone.pages || PAGES_PER_ZONE) && ADDS_USED + rows.length < ADD_BUDGET) {
     let res;
     try {
       res = await fetch(url, { headers: { 'X-API-Key': key } });
